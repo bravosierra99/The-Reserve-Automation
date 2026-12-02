@@ -8,8 +8,8 @@
  * object must be returned intact.
  *
  * Covers: cocktail list loading + search, method/min-score client filters,
- * the create-recipe modal, the quick-add-ingredient modal, the LLM
- * recipe-search modal, and the datalist Tab/Enter autocomplete helper.
+ * the create-recipe modal, the quick-add-ingredient modal, the web
+ * recipe-search modal (and the sources/warning it leaves on the create form), and the datalist Tab/Enter autocomplete helper.
  *
  * Depends on the global formatApiError() helper defined in base.html.
  */
@@ -45,6 +45,9 @@ window.cocktailsApp = function cocktailsApp() {
         recipeSearching: false,
         recipeSearchError: '',
         recipeSearchSuccess: '',
+        // Where the recipe on the create form came from: null when it was typed
+        // by hand, else {fromWeb, sources: [{title, url}]}. Display only, not saved.
+        recipeOrigin: null,
 
         get filteredCocktails() {
             let list = this.cocktails;
@@ -119,6 +122,7 @@ window.cocktailsApp = function cocktailsApp() {
                     return;
                 }
                 this.showCreateForm = false;
+                this.recipeOrigin = null;
                 this.newCocktail = {
                     name: '', description: '', parent_cocktail: '', method: '', style: '', glassware: '', garnish: '',
                     ingredients: [{ingredient: '', amount: null, unit: 'oz', notes: '', optional: false}],
@@ -220,6 +224,12 @@ window.cocktailsApp = function cocktailsApp() {
                     garnish: recipe.garnish || '',
                     ingredients: recipe.ingredients || [{ingredient: '', amount: null, unit: 'oz', notes: '', optional: false}],
                     instructions: recipe.instructions || [''],
+                };
+                // Shown on the create form: this modal closes itself below.
+                this.recipeOrigin = {
+                    fromWeb: recipe.from_web === true,
+                    // Search results are untrusted: never link javascript: etc.
+                    sources: (recipe.sources || []).filter(s => /^https?:\/\//i.test(s.url)),
                 };
 
                 this.recipeSearchSuccess = `Recipe loaded! Review and edit before saving.`;

@@ -136,7 +136,38 @@ class ToolExecutor:
             logger.error(f"Web fetch failed: {e}")
             return {"error": f"Fetch failed: {str(e)}"}
 
-    def _fetch_with_validated_redirects(self, url: str) -> httpx.Response:
+    def fetch_recipe_page(self, url: str, timeout: float = 6.0, max_chars: int = 4000) -> dict:
+        """
+        Fetch a page and return the recipe text on it.
+
+        Separate from web_fetch, which returns only image URLs.
+
+        Args:
+            url: Page to read (SSRF-validated on every redirect hop)
+            timeout: Per-request timeout, well under the client's 30s default
+            max_chars: Cap on the returned text
+
+        Returns:
+            {"url": "...", "title": "...", "text": "..."} or {"error": "..."}
+        """
+        from ..utils.recipe_page import extract_recipe_text
+
+        try:
+            response = self._fetch_with_validated_redirects(url, timeout=timeout)
+            response.raise_for_status()
+            page = extract_recipe_text(response.text, max_chars=max_chars)
+        except Exception as e:
+            logger.info(f"Skipping recipe page {url}: {e}")
+            return {"error": f"Fetch failed: {e}"}
+
+        if not page:
+            logger.info(f"Skipping recipe page {url}: no recipe found")
+            return {"error": "No recipe found on page"}
+        return {"url": url, **page}
+
+    def _fetch_with_validated_redirects(
+        self, url: str, timeout: float | None = None
+    ) -> httpx.Response:
         """GET `url`, manually following redirects while re-validating every hop
         against validate_url_not_internal. Raises ValueError if any hop targets
         a private/internal address, and httpx errors for transport failures.
@@ -144,6 +175,8 @@ class ToolExecutor:
         Re-validating per-hop prevents a search-result-poisoning SSRF: even if
         the originally-supplied URL is public, a 30x to http://169.254.169.254
         (or any RFC1918 host) is rejected before we make the follow-up request.
+
+        `timeout` overrides the client's default for each request.
         """
         from urllib.parse import urljoin
 
@@ -152,7 +185,10 @@ class ToolExecutor:
         current_url = url
         for hop in range(self._MAX_REDIRECTS + 1):
             validate_url_not_internal(current_url)
-            response = self.http_client.get(current_url)
+            response = self.http_client.get(
+                current_url,
+                timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
+            )
             if not response.is_redirect:
                 return response
 

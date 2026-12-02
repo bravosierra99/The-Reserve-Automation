@@ -424,7 +424,8 @@ describe('searchRecipe', () => {
     // HAND-WRITTEN fixture (not contract-sourced): POST
     // /api/v1/cocktails/search-recipe is LLM-backed (LM Studio) and its
     // response cannot be captured deterministically by the contract producer.
-    // Shape: routes/cocktails.py::search_cocktail_recipe (LLM-produced JSON).
+    // Shape: web/services/recipe_search.py::search_recipe (LLM-produced JSON
+    // plus server-set sources/from_web).
     const RECIPE = {
         name: 'Margarita',
         description: 'Tequila, lime, orange liqueur',
@@ -437,6 +438,8 @@ describe('searchRecipe', () => {
             { ingredient: 'Lime Juice', amount: 0.75, unit: 'oz' },
         ],
         instructions: ['Shake with ice', 'Strain into a coupe'],
+        sources: [{ title: 'Margarita – IBA', url: 'https://iba-world.com/iba-cocktail/margarita/' }],
+        from_web: true,
     };
 
     it('requires a query', async () => {
@@ -478,6 +481,55 @@ describe('searchRecipe', () => {
         expect(app.showRecipeSearch).toBe(false);
         expect(app.recipeSearchQuery).toBe('');
         expect(app.recipeSearchSuccess).toBe('');
+        // The create form still shows the sources once the modal is gone.
+        expect(app.recipeOrigin).toEqual({ fromWeb: true, sources: RECIPE.sources });
+    });
+
+    it('marks a recipe from the model\'s memory as not from the web', async () => {
+        vi.useFakeTimers();
+        vi.stubGlobal('fetch', routeFetch([
+            ['/api/v1/cocktails/search-recipe', jsonResponse({ ...RECIPE, sources: [], from_web: false })],
+        ]));
+        const app = freshApp();
+        expect(app.recipeOrigin).toBe(null);
+        app.recipeSearchQuery = 'Margarita';
+        await app.searchRecipe();
+        expect(app.recipeOrigin).toEqual({ fromWeb: false, sources: [] });
+    });
+
+    it('only keeps http(s) source links', async () => {
+        vi.useFakeTimers();
+        const sources = [
+            { title: 'bad', url: 'javascript:alert(1)' },
+            { title: 'worse', url: 'data:text/html,x' },
+            { title: 'none' },
+            { title: 'ok', url: 'HTTP://example.com/a' },
+        ];
+        vi.stubGlobal('fetch', routeFetch([
+            ['/api/v1/cocktails/search-recipe', jsonResponse({ ...RECIPE, sources })],
+        ]));
+        const app = freshApp();
+        app.recipeSearchQuery = 'Margarita';
+        await app.searchRecipe();
+        expect(app.recipeOrigin.sources).toEqual([sources[3]]);
+    });
+
+    it('forgets the sources once the cocktail is saved, and never sends them', async () => {
+        vi.useFakeTimers();
+        const fetchMock = routeFetch([
+            ['/api/v1/cocktails/search-recipe', jsonResponse(RECIPE)],
+            ['/api/v1/cocktails', jsonResponse([])],
+        ]);
+        vi.stubGlobal('fetch', fetchMock);
+        const app = freshApp();
+        app.recipeSearchQuery = 'Margarita';
+        await app.searchRecipe();
+        await app.saveCocktail();
+        expect(app.recipeOrigin).toBe(null);
+        const saved = JSON.parse(fetchMock.mock.calls[1][1].body);
+        expect(saved.name).toBe('Margarita');
+        expect(saved).not.toHaveProperty('sources');
+        expect(saved).not.toHaveProperty('from_web');
     });
 
     it('falls back to the typed name and blank rows for sparse LLM output', async () => {

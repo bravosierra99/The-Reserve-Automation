@@ -1,6 +1,5 @@
 """Cocktail recipe management endpoints."""
 
-import json
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -22,6 +21,7 @@ from ...db.engine import get_db
 from ...db.repositories import get_cocktail_repo
 from ...db.repositories.cocktail_repo import SQLiteCocktailRepository
 from ..auth.dependencies import require
+from ..services.recipe_search import RecipeParseError, search_recipe
 from ..templating import make_templates
 
 router = APIRouter()
@@ -439,60 +439,20 @@ class RecipeSearchRequest(BaseModel):
 @router.post("/api/v1/cocktails/search-recipe", dependencies=[Depends(require("cocktails.create"))])
 async def search_cocktail_recipe(request_data: RecipeSearchRequest):
     """
-    Search for a cocktail recipe using LLM.
+    Search for a cocktail recipe: web search, then the LLM reads it off the pages.
 
-    Accepts a cocktail name and returns a structured recipe.
+    Returns the recipe fields plus "sources" ([{title, url}]) and "from_web".
+    from_web=false means nothing usable was found and the recipe is the model's
+    own memory, which the UI must flag as unverified.
     """
     try:
         from ...core.config import Config
         from ...llm.gateway import LLMGateway
 
         config = Config.load()
+        return await search_recipe(request_data.query, LLMGateway(config.llm))
 
-        prompt = f"""Provide a classic recipe for the cocktail: {request_data.query}
-
-Return a JSON object with the following structure:
-{{
-  "name": "Cocktail Name",
-  "description": "Brief description of the cocktail",
-  "method": "shaken/stirred/built/blended",
-  "style": "classic/modern/tiki/sour/highball",
-  "glassware": "Type of glass (e.g., coupe, rocks, highball)",
-  "garnish": "Garnish description",
-  "ingredients": [
-    {{"ingredient": "Ingredient name", "amount": 2.0, "unit": "oz", "notes": "optional notes"}},
-    {{"ingredient": "Ingredient name", "amount": 0.75, "unit": "oz"}}
-  ],
-  "instructions": [
-    "Step 1",
-    "Step 2"
-  ]
-}}
-
-Use standard measurements (oz for spirits, dash for bitters). Return ONLY valid JSON, no other text."""
-
-        gateway = LLMGateway(config.llm)
-        response = await gateway.complete(
-            task_type="metadata_enrichment",
-            prompt=prompt,
-            temperature=0.3,
-            max_tokens=1500,
-        )
-
-        # Parse JSON response
-        recipe_text = response.content.strip()
-        # Remove markdown code blocks if present
-        if recipe_text.startswith("```"):
-            recipe_text = recipe_text.split("```")[1]
-            if recipe_text.startswith("json"):
-                recipe_text = recipe_text[4:]
-            recipe_text = recipe_text.strip()
-
-        recipe_data = json.loads(recipe_text)
-
-        return recipe_data
-
-    except json.JSONDecodeError as e:
+    except RecipeParseError as e:
         logger.error(f"Failed to parse recipe JSON: {e}")
         raise HTTPException(status_code=500, detail="Failed to parse recipe from LLM response")
     except Exception as e:
