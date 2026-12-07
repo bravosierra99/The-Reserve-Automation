@@ -1,0 +1,29 @@
+{
+  "event_id": "00000000-0000-4000-8000-000000000001",
+  "name": "Contract Snap Night",
+  "beverage_type": "whiskey",
+  "is_blind": false,
+  "status": "open",
+  "host_name": "Ben",
+  "event_type": "bottle",
+  "event_mode": "standard",
+  "created_at": "2026-07-07T19:00:00",
+  "bottles": [
+    {
+      "bottle_id": "1",
+      "bottle_name": "Willett - Family Estate Single Barrel",
+      "bottle_path": "1",
+      "blind_number": null,
+      "temporary": false
+    },
+    {
+      "bottle_id": "6",
+      "bottle_name": "Wild Turkey - Rare Breed",
+      "bottle_path": "6",
+      "blind_number": null,
+      "temporary": true
+    }
+  ],
+  "cocktails": [],
+  "participants": {}
+}

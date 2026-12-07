@@ -101,6 +101,7 @@ describe('loadEvents', () => {
             bottle_name: 'Willett - Family Estate Single Barrel',
             bottle_path: '1',
             blind_number: 1,
+            temporary: false,
         });
         expect(whiskey.cocktails).toEqual([]);
 

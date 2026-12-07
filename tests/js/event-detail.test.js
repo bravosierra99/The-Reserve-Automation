@@ -272,6 +272,7 @@ describe('loadEvent', () => {
         // participants keyed by id carrying participant_name (NOT name).
         expect(app.event.bottles[0]).toEqual({
             bottle_id: '1', bottle_name: 'Bottle #1', bottle_path: '1', blind_number: 1,
+            temporary: false,
         });
         const participants = Object.values(app.event.participants);
         expect(participants.map(p => p.participant_name)).toEqual(['Alice', 'Bob']);
@@ -604,5 +605,286 @@ describe('isHost', () => {
         // Once the event loads (host known) but before joining, it is false.
         app.event = makeEvent();
         expect(app.isHost()).toBe(false);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Results so far + snapping a bottle that isn't in the collection
+//
+// Contract fixtures (tests/contract/test_events_contract.py, snap flow):
+//   event_detail_with_temp        open non-blind whiskey event holding a temp bottle
+//   event_snap_complete           final SSE event of POST .../bottles/snap
+//   event_temp_bottle_added       POST .../bottles/temp -> added
+//   event_temp_bottle_duplicates  POST .../bottles/temp -> duplicate_found
+// ---------------------------------------------------------------------------
+
+// A fetch Response whose body streams SSE events, split mid-event so the
+// reader's buffering across chunks is exercised.
+function sseResponse(events) {
+    const text = events.map(e => `data: ${JSON.stringify(e)}\n\n`).join('');
+    const bytes = new TextEncoder().encode(text);
+    const mid = Math.floor(bytes.length / 2);
+    const chunks = [bytes.slice(0, mid), bytes.slice(mid)];
+    let i = 0;
+    return {
+        ok: true,
+        status: 200,
+        type: 'basic',
+        body: { getReader: () => ({ read: async () => (i < chunks.length ? { done: false, value: chunks[i++] } : { done: true }) }) },
+    };
+}
+
+function snapApp(eventOverrides = {}) {
+    const app = freshApp();
+    app.event = { ...loadContract('event_detail_with_temp'), ...eventOverrides };
+    app.loadEvent = vi.fn();
+    return app;
+}
+
+const PHOTO = { name: 'label.jpg' };
+
+describe('showResultsSoFar', () => {
+    it('offers results so far only for open bottle events', () => {
+        const app = freshApp();
+        expect(app.showResultsSoFar()).toBe(false);  // no event yet
+        app.event = makeEvent();                      // open blind bottle event
+        expect(app.showResultsSoFar()).toBe(true);
+        app.event = makeEvent({ status: 'revealed' });
+        expect(app.showResultsSoFar()).toBe(false);   // the full results card covers it
+        app.event = makeEvent({ status: 'closed' });
+        expect(app.showResultsSoFar()).toBe(false);
+        app.event = makeEvent({ event_type: 'cocktail' });
+        expect(app.showResultsSoFar()).toBe(false);
+    });
+});
+
+describe('canSnap', () => {
+    it('is for whiskey bottle events that are not closed', () => {
+        const app = snapApp();
+        expect(app.canSnap()).toBe(true);
+        expect(snapApp({ status: 'revealed' }).canSnap()).toBe(true);
+        expect(snapApp({ status: 'closed' }).canSnap()).toBe(false);
+        expect(snapApp({ beverage_type: 'wine' }).canSnap()).toBe(false);
+        expect(snapApp({ event_type: 'cocktail' }).canSnap()).toBe(false);
+        app.event = null;
+        expect(app.canSnap()).toBe(false);
+    });
+});
+
+describe('snapFileSelected', () => {
+    it('clears the input (so the same photo can be picked again) and starts the snap', async () => {
+        const app = snapApp();
+        app.startSnap = vi.fn();
+        const target = { files: [PHOTO], value: 'C:\\fakepath\\label.jpg' };
+        await app.snapFileSelected({ target });
+        expect(target.value).toBe('');
+        expect(app.startSnap).toHaveBeenCalledWith(PHOTO);
+    });
+
+    it('does nothing when the picker is cancelled', async () => {
+        const app = snapApp();
+        app.startSnap = vi.fn();
+        await app.snapFileSelected({ target: { files: [], value: '' } });
+        expect(app.startSnap).not.toHaveBeenCalled();
+    });
+});
+
+describe('startSnap', () => {
+    beforeEach(() => {
+        URL.createObjectURL = vi.fn(() => 'blob:preview');
+        URL.revokeObjectURL = vi.fn();
+    });
+
+    it('streams the label read and opens the review form with the extracted bottle', async () => {
+        const complete = loadContract('event_snap_complete');
+        const messages = [];
+        vi.stubGlobal('fetch', vi.fn(async () => sseResponse([
+            { status: 'uploading', message: 'Saving image...' },
+            { status: 'extracting', message: 'Analyzing bottle label... (15s elapsed)' },
+            complete,
+        ])));
+        const app = snapApp();
+        // Watch the progress line as events arrive.
+        const orig = app.readEventStream.bind(app);
+        app.readEventStream = (res, onEvent) => orig(res, (e) => { onEvent(e); messages.push(app.snapMessage); });
+
+        await app.startSnap(PHOTO);
+
+        const [url, opts] = fetch.mock.calls[0];
+        expect(url).toBe(`/api/v1/events/${app.eventId}/bottles/snap`);
+        expect(opts.method).toBe('POST');
+        expect(opts.redirect).toBe('manual');
+        expect(opts.body.get('file')).toBeTruthy();
+        expect(messages).toEqual(['Saving image...', 'Analyzing bottle label... (15s elapsed)']);
+
+        expect(app.snapStep).toBe('review');
+        expect(app.snapError).toBe(false);
+        expect(app.snapUploadId).toBe(complete.upload_id);
+        expect(app.snapPreview).toBe('blob:preview');
+        expect(app.snapBottle.producer).toBe('Wild Turkey');
+        expect(app.snapBottle.proof).toBe(116.8);
+        // Unknown review fields become '' so the inputs bind cleanly.
+        expect(app.snapBottle.age_statement).toBe('');
+        expect(app.snapBottle.batch_number).toBe('');
+        // Other extracted fields ride along untouched.
+        expect(app.snapBottle.source).toBe(complete.bottles[0].source);
+    });
+
+    it('shows the extraction error when the label read fails', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => sseResponse([
+            { status: 'checking_model', message: 'Connecting to LM Studio...' },
+            { status: 'error', message: "Extraction failed — can't reach LM Studio" },
+        ])));
+        const app = snapApp();
+        await app.startSnap(PHOTO);
+        expect(app.snapStep).toBe('');
+        expect(app.snapError).toBe(true);
+        expect(app.snapMessage).toContain("can't reach LM Studio");
+    });
+
+    it('reports a stream that ends without an answer', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => sseResponse([{ status: 'uploading', message: 'Saving image...' }])));
+        const app = snapApp();
+        await app.startSnap(PHOTO);
+        expect(app.snapError).toBe(true);
+        expect(app.snapMessage).toMatch(/stopped without an answer/);
+    });
+
+    it('shows the server detail on an HTTP error (e.g. a closed event)', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ detail: 'Event is closed' }, { ok: false, status: 400 })));
+        const app = snapApp();
+        await app.startSnap(PHOTO);
+        expect(app.snapError).toBe(true);
+        expect(app.snapMessage).toBe('Event is closed');
+    });
+
+    it('asks for a reload when the login has lapsed', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 0, type: 'opaqueredirect' })));
+        const app = snapApp();
+        await app.startSnap(PHOTO);
+        expect(app.snapMessage).toMatch(/login has expired/);
+    });
+});
+
+describe('addSnappedBottle', () => {
+    function reviewing(app) {
+        const complete = loadContract('event_snap_complete');
+        app.snapBottle = { ...complete.bottles[0], age_statement: '', batch_number: '  ' };
+        app.snapUploadId = complete.upload_id;
+        app.snapStep = 'review';
+        return app;
+    }
+
+    it('needs a producer and a name', async () => {
+        const app = reviewing(snapApp());
+        app.snapBottle.name = '  ';
+        await app.addSnappedBottle();
+        expect(fetch).not.toHaveBeenCalled();
+        expect(app.snapError).toBe(true);
+        expect(app.snapMessage).toMatch(/Producer and name/);
+    });
+
+    it('posts the checked bottle (blanks as null) and reports the add', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(loadContract('event_temp_bottle_added'))));
+        const app = reviewing(snapApp());
+        const uploadId = app.snapUploadId;
+        await app.addSnappedBottle();
+
+        const [url, opts] = fetch.mock.calls[0];
+        expect(url).toBe(`/api/v1/events/${app.eventId}/bottles/temp`);
+        const body = JSON.parse(opts.body);
+        expect(body.upload_id).toBe(uploadId);
+        expect(body.add_as_new).toBe(false);
+        expect(body.bottle.producer).toBe('Wild Turkey');
+        expect(body.bottle.age_statement).toBeNull();
+        expect(body.bottle.batch_number).toBeNull();
+
+        expect(app.addBottleMessage).toBe('Added Wild Turkey - Rare Breed');
+        expect(app.addBottleError).toBe(false);
+        expect(app.snapStep).toBe('');
+        expect(app.snapBottle).toBeNull();
+        expect(app.loadEvent).toHaveBeenCalled();
+    });
+
+    it('says which blind number a snapped bottle got', async () => {
+        const added = loadContract('event_temp_bottle_added');
+        added.bottle = { bottle_id: added.bottle.bottle_id, bottle_name: 'Bottle #4', blind_number: 4 };
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(added)));
+        const app = reviewing(snapApp());
+        await app.addSnappedBottle();
+        expect(app.addBottleMessage).toBe('Added as Bottle #4');
+    });
+
+    it('notes when an identical collection bottle was used instead', async () => {
+        const added = { ...loadContract('event_temp_bottle_added'), reused: true, temporary: false };
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(added)));
+        const app = reviewing(snapApp());
+        await app.addSnappedBottle();
+        expect(app.addBottleMessage).toMatch(/already in your collection/);
+    });
+
+    it('shows collection look-alikes instead of adding', async () => {
+        const dupes = loadContract('event_temp_bottle_duplicates');
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(dupes)));
+        const app = reviewing(snapApp());
+        await app.addSnappedBottle();
+        expect(app.snapStep).toBe('duplicates');
+        expect(app.snapDuplicates).toEqual(dupes.duplicates);
+        expect(app.snapBottle).not.toBeNull();   // kept for "No, it's a different bottle"
+        expect(app.loadEvent).not.toHaveBeenCalled();
+    });
+
+    it('"No, it\'s a different bottle" resends with add_as_new', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(loadContract('event_temp_bottle_added'))));
+        const app = reviewing(snapApp());
+        await app.addSnappedBottle(true);
+        expect(JSON.parse(fetch.mock.calls[0][1].body).add_as_new).toBe(true);
+    });
+
+    it('keeps the form open with the error on failure', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ detail: 'Check these fields: proof' }, { ok: false, status: 400 })));
+        const app = reviewing(snapApp());
+        await app.addSnappedBottle();
+        expect(app.snapStep).toBe('review');
+        expect(app.snapError).toBe(true);
+        expect(app.snapMessage).toBe('Check these fields: proof');
+        expect(app.snapSaving).toBe(false);
+    });
+});
+
+describe('useExistingBottle', () => {
+    it('adds the matched collection bottle through the normal add and closes the snap', async () => {
+        const [dup] = loadContract('event_temp_bottle_duplicates').duplicates;
+        vi.stubGlobal('fetch', routeFetch([
+            ['/bottles', jsonResponse(loadContract('event_add_bottle_response_open'))],
+        ]));
+        const app = snapApp();
+        app.snapStep = 'duplicates';
+        app.snapDuplicates = [dup];
+        await app.useExistingBottle(dup);
+
+        const [url, opts] = fetch.mock.calls[0];
+        expect(url).toBe(`/api/v1/events/${app.eventId}/bottles`);
+        expect(JSON.parse(opts.body)).toEqual({ bottle_id: String(dup.id) });
+        expect(app.snapStep).toBe('');
+        expect(app.snapDuplicates).toEqual([]);
+        expect(app.addBottleMessage).toMatch(/^Added /);
+    });
+});
+
+describe('resetSnap', () => {
+    it('clears the snap state and frees the photo preview', () => {
+        URL.revokeObjectURL = vi.fn();
+        const app = snapApp();
+        Object.assign(app, {
+            snapStep: 'review', snapMessage: 'x', snapError: true, snapBottle: {},
+            snapUploadId: 'u', snapDuplicates: [{}], snapPreview: 'blob:p', snapSaving: true,
+        });
+        app.resetSnap();
+        expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:p');
+        expect(app).toMatchObject({
+            snapStep: '', snapMessage: '', snapError: false, snapBottle: null,
+            snapUploadId: null, snapDuplicates: [], snapPreview: null, snapSaving: false,
+        });
     });
 });

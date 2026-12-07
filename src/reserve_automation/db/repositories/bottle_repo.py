@@ -20,8 +20,14 @@ class SQLiteBottleRepository:
             return None
         return bottle_to_pydantic(db_bottle)
 
-    def get_all(self, beverage_type: str | None = None) -> list[BottleMetadata]:
+    def get_all(
+        self, beverage_type: str | None = None, include_temp: bool = False
+    ) -> list[BottleMetadata]:
+        """All collection bottles. Temp (event-only) bottles are left out unless
+        include_temp: every list, search and duplicate check is about the collection."""
         query = self.db.query(BottleModel)
+        if not include_temp:
+            query = query.filter(BottleModel.temp_event_id.is_(None))
         if beverage_type:
             query = query.filter(BottleModel.type == beverage_type)
         query = query.order_by(BottleModel.producer, BottleModel.name)
@@ -51,10 +57,13 @@ class SQLiteBottleRepository:
         self.db.commit()
         return True
 
-    def search(self, query: str) -> list[BottleMetadata]:
+    def search(self, query: str, include_temp: bool = False) -> list[BottleMetadata]:
         pattern = f"%{query}%"
+        base = self.db.query(BottleModel)
+        if not include_temp:
+            base = base.filter(BottleModel.temp_event_id.is_(None))
         results = (
-            self.db.query(BottleModel)
+            base
             .filter(
                 or_(
                     BottleModel.producer.ilike(pattern),
@@ -104,3 +113,46 @@ class SQLiteBottleRepository:
         db_bottle.label_image_path = label_path
         self.db.commit()
         return True
+
+    # --- Temp (event-only) bottles -------------------------------------------
+    # temp_event_id is written ONLY here: it is not a BottleMetadata field, so
+    # update()'s full overwrite never touches it (see BottleModel.temp_event_id).
+
+    def create_temp(self, bottle: BottleMetadata, event_id: str) -> BottleMetadata:
+        """Create a bottle that belongs to an event rather than the collection."""
+        db_bottle = pydantic_to_bottle(bottle)
+        db_bottle.temp_event_id = event_id
+        self.db.add(db_bottle)
+        self.db.commit()
+        self.db.refresh(db_bottle)
+        return bottle_to_pydantic(db_bottle)
+
+    def temp_event_of(self, bottle_id: int) -> str | None:
+        """The owning event's id if the bottle is temp, else None."""
+        db_bottle = self.db.get(BottleModel, bottle_id)
+        return db_bottle.temp_event_id if db_bottle else None
+
+    def promote(self, bottle_id: int) -> bool:
+        """Make a temp bottle a normal collection bottle."""
+        db_bottle = self.db.get(BottleModel, bottle_id)
+        if db_bottle is None:
+            return False
+        db_bottle.temp_event_id = None
+        self.db.commit()
+        return True
+
+    def temp_bottle_ids(self, event_id: str) -> list[int]:
+        """Ids of the temp bottles an event owns."""
+        rows = (
+            self.db.query(BottleModel.id)
+            .filter(BottleModel.temp_event_id == event_id)
+            .all()
+        )
+        return [r[0] for r in rows]
+
+    def reassign_temp(self, bottle_id: int, event_id: str) -> None:
+        """Hand a temp bottle to another event that also uses it."""
+        db_bottle = self.db.get(BottleModel, bottle_id)
+        if db_bottle is not None:
+            db_bottle.temp_event_id = event_id
+            self.db.commit()

@@ -301,38 +301,27 @@ async def upload_bottle(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/api/v1/bottles/upload/stream", dependencies=[Depends(require("bottles.create"))])
-async def upload_bottle_stream(
-    file: UploadFile = File(...),
-    upload_type: str = Form("bottle_image"),
-    beverage_type: str = Form("auto"),
-    expected_count: Optional[int] = Form(None),
-    purchase_source: Optional[str] = Form(None),
-    order_ref: Optional[str] = Form(None),
-    order_date: Optional[str] = Form(None),
-    inventory: int = Form(0),
-):
-    """
-    Upload and extract bottle data with real-time status updates via SSE.
-
-    Returns a text/event-stream where each event is a JSON object:
-      { "status": "uploading"|"checking_model"|"extracting"|"complete"|"error",
-        "message": "...",
-        ... extra fields on "complete" }
-
-    On "complete":
-      { "status": "complete", "upload_id": str, "bottles": [...], "is_manifest": bool }
-    On "error":
-      { "status": "error", "message": "..." }
+def extraction_stream(
+    file_content: bytes,
+    file_name: str,
+    *,
+    upload_type: str = "bottle_image",
+    beverage_type: str = "auto",
+    expected_count: Optional[int] = None,
+    purchase_source: Optional[str] = None,
+    order_ref: Optional[str] = None,
+    order_date: Optional[str] = None,
+    inventory: int = 0,
+) -> StreamingResponse:
+    """The upload -> extract pipeline as an SSE response (event format in
+    upload_bottle_stream's docstring). Shared by the upload page and the event
+    snap route (web/routes/events.py), so both get the model wait and heartbeats.
     """
     from ...app import core_config, upload_service
 
     if not upload_service or not core_config:
         raise HTTPException(status_code=500, detail="Service not initialized")
 
-    # Read the file content NOW (before the generator starts — UploadFile is not re-readable)
-    file_content = await file.read()
-    file_name = file.filename or "upload"
     upload_id = str(uuid.uuid4())
 
     # Determine which LM Studio model/URL will be used for status messages
@@ -476,6 +465,47 @@ async def upload_bottle_stream(
             "X-Accel-Buffering": "no",
             "Connection": "keep-alive",
         },
+    )
+
+
+@router.post("/api/v1/bottles/upload/stream", dependencies=[Depends(require("bottles.create"))])
+async def upload_bottle_stream(
+    file: UploadFile = File(...),
+    upload_type: str = Form("bottle_image"),
+    beverage_type: str = Form("auto"),
+    expected_count: Optional[int] = Form(None),
+    purchase_source: Optional[str] = Form(None),
+    order_ref: Optional[str] = Form(None),
+    order_date: Optional[str] = Form(None),
+    inventory: int = Form(0),
+):
+    """
+    Upload and extract bottle data with real-time status updates via SSE.
+
+    Returns a text/event-stream where each event is a JSON object:
+      { "status": "uploading"|"checking_model"|"extracting"|"complete"|"error",
+        "message": "...",
+        ... extra fields on "complete" }
+
+    On "complete":
+      { "status": "complete", "upload_id": str, "bottles": [...], "is_manifest": bool }
+    On "error":
+      { "status": "error", "message": "..." }
+    """
+    # Read the file content NOW (before the generator starts — UploadFile is not re-readable)
+    file_content = await file.read()
+    file_name = file.filename or "upload"
+
+    return extraction_stream(
+        file_content,
+        file_name,
+        upload_type=upload_type,
+        beverage_type=beverage_type,
+        expected_count=expected_count,
+        purchase_source=purchase_source,
+        order_ref=order_ref,
+        order_date=order_date,
+        inventory=inventory,
     )
 
 

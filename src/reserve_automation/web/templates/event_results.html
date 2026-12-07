@@ -36,6 +36,17 @@
                     ← Back to Event
                 </a>
             </div>
+            <!-- Results so far (tasting still open) -->
+            <div x-show="inProgress" class="mt-2 bg-amber-50 border border-amber-200 rounded-lg p-4 flex items-center justify-between gap-4">
+                <p class="text-amber-800 text-sm">
+                    <strong>Results so far</strong> — the tasting is still going, so these will change.
+                    Updates every 15 seconds.
+                    <span x-show="event?.is_blind">Blind bottles stay numbered until the reveal.</span>
+                </p>
+                <button @click="refresh()" class="flex-shrink-0 px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold rounded">
+                    Refresh
+                </button>
+            </div>
         </div>
 
         <!-- Overall Rankings -->
@@ -121,7 +132,7 @@
                     <tbody>
                         <template x-for="bottle in event?.bottles" :key="bottle.bottle_path">
                             <tr class="border-b border-gray-200 hover:bg-gray-50">
-                                <td class="p-3 font-medium text-gray-800" x-text="bottle.bottle_name"></td>
+                                <td class="p-3 font-medium text-gray-800" x-text="bottleLabel(bottle)"></td>
                                 <template x-for="participantId in Object.keys(event.participants)" :key="participantId">
                                     <td class="p-3 text-center">
                                         <template x-if="getTastingForBottle(participantId, bottle.bottle_path)">

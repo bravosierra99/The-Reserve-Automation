@@ -616,8 +616,42 @@ window.managementApp = function() {
             }
         },
 
+        // Temp bottles: snapped at the tasting, not in the collection.
+        tempBottles(event) {
+            return (event?.bottles || []).filter(b => b.temporary);
+        },
+
+        // Listed after the reveal (or for non-blind events) so the host isn't
+        // shown a blind tasting's answers by accident.
+        showTempBottles(event) {
+            return this.tempBottles(event).length > 0 && !(event.is_blind && event.status === 'open');
+        },
+
+        async keepTempBottle(eventId, bottle) {
+            try {
+                const response = await fetch(`/api/v1/events/${eventId}/bottles/${bottle.bottle_id}/keep`, {
+                    method: 'POST'
+                });
+                if (!response.ok) {
+                    let detail = 'Failed to add bottle to the collection';
+                    try { detail = (await response.json()).detail || detail; } catch (_) {}
+                    throw new Error(detail);
+                }
+                await this.loadManagedEvents();
+                this.showToast(`${bottle.bottle_name} added to the collection`);
+            } catch (error) {
+                console.error('Failed to keep temp bottle:', error);
+                alert(error.message);
+            }
+        },
+
         async deleteEventFromManagement(eventId) {
-            if (!confirm('Delete this event permanently? This cannot be undone.')) return;
+            const event = (this.managedEvents || []).find(e => e.event_id === eventId);
+            const temps = this.tempBottles(event).length;
+            const warning = temps
+                ? `Delete this event permanently? Its ${temps} snapped bottle${temps === 1 ? '' : 's'} not in the collection, and everyone's scores for ${temps === 1 ? 'it' : 'them'}, will be deleted too. This cannot be undone.`
+                : 'Delete this event permanently? This cannot be undone.';
+            if (!confirm(warning)) return;
 
             try {
                 const response = await fetch(`/api/v1/events/${eventId}`, {

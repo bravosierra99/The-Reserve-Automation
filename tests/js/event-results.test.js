@@ -146,15 +146,34 @@ describe('loadEventAndCalculateResults', () => {
         expect(app.overallRankings.length).toBe(3);
     });
 
-    it('refuses results for still-open (blind) events — names stay hidden pre-reveal', async () => {
+    it('shows results so far for a still-open event', async () => {
+        vi.stubGlobal('fetch', routeFetch([
+            ['/api/v1/events/', jsonResponse(makeWhiskeyEvent({ status: 'open', is_blind: false }))],
+        ]));
+        const app = freshApp();
+        await app.loadEventAndCalculateResults();
+        expect(app.error).toBeNull();
+        expect(app.inProgress).toBe(true);
+        expect(app.overallRankings.map(r => r.bottle_name)).toEqual([WILLETT, WELLER, BLANTONS]);
+    });
+
+    it('keeps blind bottles numbered while open, even when the API sent real names (host view)', async () => {
+        // A manager's GET is unredacted; the page must still not spoil the host.
         vi.stubGlobal('fetch', routeFetch([
             ['/api/v1/events/', jsonResponse(makeWhiskeyEvent({ status: 'open' }))],
         ]));
         const app = freshApp();
         await app.loadEventAndCalculateResults();
-        expect(app.error).toBe('Results are only available after the event has been revealed');
-        expect(app.loading).toBe(false);
-        expect(app.overallRankings).toEqual([]);
+        const names = app.overallRankings.map(r => r.bottle_name);
+        expect(names.every(n => /^Bottle #\d+$/.test(n))).toBe(true);
+        for (const p of app.participantRankings) {
+            expect(p.rankings.every(r => /^Bottle #\d+$/.test(r.bottle_name))).toBe(true);
+        }
+        const [participantId] = Object.keys(app.event.participants);
+        const tasting = app.event.participants[participantId].tastings[0];
+        app.openTastingModal(participantId, app.tastingBottleKey(tasting));
+        expect(app.modalData.bottleName).toMatch(/^Bottle #\d+$/);
+        expect(JSON.stringify(app.overallRankings)).not.toContain('Willett');
     });
 
     it('shows a specific message on 404', async () => {
@@ -552,5 +571,76 @@ describe('openTastingModal', () => {
         app.event = makeWhiskeyEvent();
         app.openTastingModal(ALICE, '3');
         expect(app.showModal).toBe(false);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Results so far: labels and refreshing
+// ---------------------------------------------------------------------------
+
+describe('bottleLabel', () => {
+    it('numbers blind bottles only while the event is open', () => {
+        const app = freshApp();
+        const bottle = { bottle_name: WILLETT, blind_number: 3 };
+        app.event = makeWhiskeyEvent({ status: 'open' });   // contract event is blind
+        expect(app.bottleLabel(bottle)).toBe('Bottle #3');
+        app.event = makeWhiskeyEvent({ status: 'revealed' });
+        expect(app.bottleLabel(bottle)).toBe(WILLETT);
+        app.event = makeWhiskeyEvent({ status: 'open', is_blind: false });
+        expect(app.bottleLabel(bottle)).toBe(WILLETT);
+        expect(app.bottleLabel(null)).toBe('');
+    });
+});
+
+describe('refreshing while the tasting is open', () => {
+    it('polls every REFRESH_SECONDS while open and stops once the event ends', async () => {
+        vi.useFakeTimers();
+        let status = 'open';
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(makeWhiskeyEvent({ status }))));
+        const app = freshApp();
+        await app.init();
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(app.refreshTimer).not.toBeNull();
+
+        await vi.advanceTimersByTimeAsync(app.REFRESH_SECONDS * 1000);
+        expect(fetch).toHaveBeenCalledTimes(2);
+
+        status = 'closed';
+        await vi.advanceTimersByTimeAsync(app.REFRESH_SECONDS * 1000);
+        expect(fetch).toHaveBeenCalledTimes(3);
+        expect(app.refreshTimer).toBeNull();
+
+        await vi.advanceTimersByTimeAsync(app.REFRESH_SECONDS * 3000);
+        expect(fetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not poll a finished event', async () => {
+        vi.useFakeTimers();
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(makeWhiskeyEvent())));  // closed
+        const app = freshApp();
+        await app.init();
+        expect(app.refreshTimer).toBeNull();
+    });
+
+    it('keeps the results on screen when a refresh fails', async () => {
+        vi.stubGlobal('fetch', routeFetch([
+            ['/api/v1/events/', jsonResponse(makeWhiskeyEvent({ status: 'open' }))],
+        ]));
+        const app = freshApp();
+        await app.loadEventAndCalculateResults();
+        const before = app.overallRankings;
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+        vi.stubGlobal('fetch', routeFetch([
+            ['/api/v1/events/', jsonResponse({}, { ok: false, status: 502 })],
+        ]));
+        await app.refresh();
+        expect(app.error).toBeNull();
+        expect(app.overallRankings).toBe(before);
+
+        vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('offline'); }));
+        await app.refresh();
+        expect(app.error).toBeNull();
+        expect(app.overallRankings).toBe(before);
     });
 });

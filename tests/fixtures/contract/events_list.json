@@ -14,13 +14,15 @@
         "bottle_id": "4",
         "bottle_name": "Caymus Vineyards - Cabernet Sauvignon (2021)",
         "bottle_path": "4",
-        "blind_number": 1
+        "blind_number": 1,
+        "temporary": false
       },
       {
         "bottle_id": "5",
         "bottle_name": "Opus One - Opus One (2019)",
         "bottle_path": "5",
-        "blind_number": 2
+        "blind_number": 2,
+        "temporary": false
       }
     ],
     "cocktails": [],
@@ -78,19 +80,22 @@
         "bottle_id": "1",
         "bottle_name": "Willett - Family Estate Single Barrel",
         "bottle_path": "1",
-        "blind_number": 1
+        "blind_number": 1,
+        "temporary": false
       },
       {
         "bottle_id": "2",
         "bottle_name": "Buffalo Trace - Weller Special Reserve",
         "bottle_path": "2",
-        "blind_number": 2
+        "blind_number": 2,
+        "temporary": false
       },
       {
         "bottle_id": "3",
         "bottle_name": "Blantons - Original Single Barrel",
         "bottle_path": "3",
-        "blind_number": 3
+        "blind_number": 3,
+        "temporary": false
       }
     ],
     "cocktails": [],

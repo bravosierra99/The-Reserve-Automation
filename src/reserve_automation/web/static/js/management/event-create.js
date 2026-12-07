@@ -86,9 +86,9 @@ window.eventCreateModule = function() {
         },
 
         canCreateEvent() {
+            // No bottles is fine: they can be added or snapped during the tasting.
             return this.eventName.trim() !== '' &&
-                   this.eventHostName.trim() !== '' &&
-                   this.eventSelectedBottles.length > 0;
+                   this.eventHostName.trim() !== '';
         },
 
         async createEvent() {

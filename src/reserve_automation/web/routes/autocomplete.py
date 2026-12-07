@@ -37,7 +37,8 @@ def autocomplete_bottles(field: str, q: str = "", db: Session = Depends(get_db))
     col = getattr(BottleModel, field)
     stmt = (
         select(col, func.count().label("cnt"))
-        .where(col.isnot(None), col != "")
+        # Temp (event-only) bottles aren't in the collection; don't suggest their values.
+        .where(col.isnot(None), col != "", BottleModel.temp_event_id.is_(None))
         .group_by(col)
         .order_by(func.count().desc())
     )

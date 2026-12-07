@@ -24,8 +24,11 @@
 //              bottle_id (the DB id, saved by /api/v1/manual-tasting/save);
 //              legacy tastings may carry bottle_path instead — read via
 //              tastingBottleKey(). Blind events pre-reveal are redacted
-//              server-side (_redact_blind_bottles); results require status
-//              'revealed' or 'closed'.
+//              server-side (_redact_blind_bottles) for non-managers only, so
+//              every bottle name shown goes through bottleLabel(), which
+//              numbers blind bottles until the reveal for every role.
+//              Results are viewable at any status ("results so far" while
+//              the event is open).
 // #CLAUDE_REQ: Score formulas must match the wine AWS (out of 20) and whiskey
 //              (out of 10) fields written by the manual tasting wizard
 //              (static/js/tastings/manual-tasting.js): wine_appearance/aroma/
@@ -45,14 +48,51 @@ window.eventResultsApp = function eventResultsApp(eventId) {
             bottleName: '',
             formattedNotes: ''
         },
+        refreshTimer: null,
+
+        // Seconds between refreshes while the tasting is still going.
+        REFRESH_SECONDS: 15,
 
         async init() {
             await this.loadEventAndCalculateResults();
+            // "Results so far": keep up with new scores until the event ends.
+            if (this.inProgress) {
+                this.refreshTimer = setInterval(() => this.refresh(), this.REFRESH_SECONDS * 1000);
+            }
+        },
+
+        get inProgress() {
+            return !!this.event && this.event.status === 'open';
+        },
+
+        // What to call a bottle on this page. Blind bottles stay "Bottle #N"
+        // until the reveal for EVERYONE: the API only redacts names for
+        // non-managers, and a host who is also tasting shouldn't be spoiled.
+        bottleLabel(bottle) {
+            if (!bottle) return '';
+            if (this.event?.is_blind && this.event?.status === 'open' && bottle.blind_number) {
+                return `Bottle #${bottle.blind_number}`;
+            }
+            return bottle.bottle_name;
+        },
+
+        async refresh() {
+            await this.loadEventAndCalculateResults();
+            if (!this.inProgress && this.refreshTimer) {
+                clearInterval(this.refreshTimer);
+                this.refreshTimer = null;
+            }
         },
 
         async loadEventAndCalculateResults() {
+            // A failed background refresh keeps the results already on screen.
+            const refreshing = this.event !== null;
             try {
                 const response = await fetch(`/api/v1/events/${this.eventId}`);
+                if (!response.ok && refreshing) {
+                    console.warn(`Results refresh failed: HTTP ${response.status}`);
+                    return;
+                }
                 if (!response.ok) {
                     if (response.status === 404) {
                         this.error = 'Event not found';
@@ -65,19 +105,16 @@ window.eventResultsApp = function eventResultsApp(eventId) {
 
                 this.event = await response.json();
 
-                // Check if event is revealed or closed
-                if (this.event.status !== 'revealed' && this.event.status !== 'closed') {
-                    this.error = 'Results are only available after the event has been revealed';
-                    this.loading = false;
-                    return;
-                }
-
                 // Calculate rankings
                 this.calculateOverallRankings();
                 this.calculateParticipantRankings();
 
                 this.loading = false;
             } catch (error) {
+                if (refreshing) {
+                    console.warn('Results refresh failed:', error);
+                    return;
+                }
                 console.error('Failed to load event:', error);
                 this.error = 'Failed to load event results';
                 this.loading = false;
@@ -133,7 +170,7 @@ window.eventResultsApp = function eventResultsApp(eventId) {
 
                 rankings.push({
                     bottle_path: bottlePath,
-                    bottle_name: bottle ? bottle.bottle_name : bottlePath,
+                    bottle_name: bottle ? this.bottleLabel(bottle) : bottlePath,
                     avg_score: bottleData.total / bottleData.scores.length,
                     tasting_count: bottleData.scores.length
                 });
@@ -159,7 +196,7 @@ window.eventResultsApp = function eventResultsApp(eventId) {
 
                     bottleRankings.push({
                         bottle_path: key,
-                        bottle_name: bottle ? bottle.bottle_name : key,
+                        bottle_name: bottle ? this.bottleLabel(bottle) : key,
                         score: score
                     });
                 }
@@ -369,7 +406,7 @@ window.eventResultsApp = function eventResultsApp(eventId) {
 
             this.modalData = {
                 participantName: this.participantName(participant),
-                bottleName: bottle.bottle_name,
+                bottleName: this.bottleLabel(bottle),
                 formattedNotes: this.formatTastingNotes(tasting)
             };
 

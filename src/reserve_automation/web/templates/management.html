@@ -388,7 +388,8 @@
                 </div>
 
                 <div x-show="eventSelectedBottles.length === 0" class="text-sm text-gray-500 text-center py-6 border border-dashed border-gray-300 rounded-lg">
-                    No bottles selected yet. Search and add bottles above.
+                    No bottles selected yet. Search and add bottles above, or start empty
+                    and add or snap bottles during the tasting.
                 </div>
             </div>
 
@@ -623,6 +624,25 @@
                                         </div>
                                     </template>
                                 </div>
+                            </div>
+                        </div>
+
+                        <!-- Temp bottles (snapped at the tasting, not in the collection) -->
+                        <div x-show="showTempBottles(event)" class="mb-4 bg-amber-50 border border-amber-200 rounded-lg p-4">
+                            <h4 class="font-bold text-amber-900 mb-1">📷 Snapped bottles</h4>
+                            <p class="text-sm text-amber-800 mb-3">
+                                Not in the collection. They're deleted with this event unless you add them.
+                            </p>
+                            <div class="space-y-2">
+                                <template x-for="bottle in tempBottles(event)" :key="bottle.bottle_id">
+                                    <div class="bg-white border border-amber-200 rounded-lg p-3 flex items-center justify-between gap-3">
+                                        <span class="text-gray-800" x-text="bottle.bottle_name"></span>
+                                        <button @click="keepTempBottle(event.event_id, bottle)"
+                                                class="flex-shrink-0 px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold rounded">
+                                            Add to collection
+                                        </button>
+                                    </div>
+                                </template>
                             </div>
                         </div>
 

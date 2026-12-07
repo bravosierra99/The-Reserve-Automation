@@ -1,0 +1,13 @@
+{
+  "status": "added",
+  "temporary": true,
+  "reused": false,
+  "message": "Bottle added",
+  "bottle": {
+    "bottle_id": "6",
+    "bottle_name": "Wild Turkey - Rare Breed",
+    "bottle_path": "6",
+    "blind_number": null,
+    "temporary": true
+  }
+}

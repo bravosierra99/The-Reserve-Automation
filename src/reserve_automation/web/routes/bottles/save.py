@@ -52,6 +52,51 @@ def clean_bottle_data(bottle_data: dict) -> dict:
     return cleaned
 
 
+def copy_temp_label(
+    upload_id: str,
+    bottle_id: str,
+    bottle_repo: SQLiteBottleRepository,
+    temp_label_index: Optional[int] = None,
+) -> None:
+    """Copy an upload's label image into media/ and point the bottle at it.
+
+    Shared by the collection save below and the event temp-bottle route
+    (web/routes/events.py) so both validate and store labels the same way.
+    """
+    temp_upload_dir = Path("/tmp/reserve_uploads") / upload_id
+    temp_labels_dir = temp_upload_dir / "labels"
+
+    # Determine which temp label to use
+    if temp_label_index is not None:
+        temp_label = temp_labels_dir / f"{temp_label_index}.jpg"
+    else:
+        temp_label = temp_labels_dir / "label.jpg"
+
+    if temp_label.exists():
+        # A bottle's label must be an actual image — manifest uploads used
+        # to leave the source invoice PDF here (GROUND_TRUTH.md #4).
+        from ....utils.image_validation import validate_label_image
+        label_ok, label_detail = validate_label_image(temp_label, min_long_side=0)
+        if not label_ok:
+            logger.warning(f"Skipping label copy for bottle {bottle_id}: {label_detail}")
+        else:
+            label_dir = MEDIA_DIR / "bottles" / bottle_id
+            label_dir.mkdir(parents=True, exist_ok=True)
+            dest_label = label_dir / "label.jpg"
+            logger.info(f"Copying label: {temp_label} -> {dest_label}")
+            shutil.copy2(temp_label, dest_label)
+
+            # Update label path in DB
+            bottle_repo.update_label_path(int(bottle_id), f"bottles/{bottle_id}/label.jpg")
+    else:
+        logger.warning(f"Temp label not found: {temp_label}")
+        if temp_upload_dir.exists():
+            dir_contents = list(temp_upload_dir.iterdir())
+        else:
+            dir_contents = "directory does not exist"
+        logger.warning(f"  Upload dir contents: {dir_contents}")
+
+
 class SaveBottleRequest(BaseModel):
     """Request to save a bottle to the database."""
     bottle: dict  # BottleMetadata as dict
@@ -138,6 +183,7 @@ async def save_bottle(
             exact = bottle_repo.find_exact(bottle.producer, bottle.name, bottle.year, bottle.type)
             if exact:
                 bottle_repo.update(int(exact.id), bottle)
+                bottle_repo.promote(int(exact.id))  # no-op unless it was a temp bottle
                 bottle_id = str(exact.id)
                 logger.info(f"force_save: updated exact-match bottle id={bottle_id}")
             else:
@@ -145,45 +191,23 @@ async def save_bottle(
                 bottle_id = str(created.id)
                 logger.info(f"force_save: created new bottle id={bottle_id}")
         else:
-            # New bottle
-            created = bottle_repo.create(bottle)
-            bottle_id = str(created.id)
-            logger.info(f"Created new bottle id={bottle_id}")
+            # Temp (event-only) bottles are invisible to the duplicate check, but
+            # share the (producer, name, year, type) unique constraint. Saving
+            # one of them through here adopts it into the collection.
+            exact = bottle_repo.find_exact(bottle.producer, bottle.name, bottle.year, bottle.type)
+            if exact and bottle_repo.temp_event_of(int(exact.id)):
+                bottle_repo.update(int(exact.id), bottle)
+                bottle_repo.promote(int(exact.id))
+                bottle_id = str(exact.id)
+                logger.info(f"Adopted temp bottle id={bottle_id} into the collection")
+            else:
+                created = bottle_repo.create(bottle)
+                bottle_id = str(created.id)
+                logger.info(f"Created new bottle id={bottle_id}")
 
         # Copy label from temp directory (if available)
         if request.upload_id:
-            temp_upload_dir = Path("/tmp/reserve_uploads") / request.upload_id
-            temp_labels_dir = temp_upload_dir / "labels"
-
-            # Determine which temp label to use
-            if request.temp_label_index is not None:
-                temp_label = temp_labels_dir / f"{request.temp_label_index}.jpg"
-            else:
-                temp_label = temp_labels_dir / "label.jpg"
-
-            if temp_label.exists():
-                # A bottle's label must be an actual image — manifest uploads used
-                # to leave the source invoice PDF here (GROUND_TRUTH.md #4).
-                from ....utils.image_validation import validate_label_image
-                label_ok, label_detail = validate_label_image(temp_label, min_long_side=0)
-                if not label_ok:
-                    logger.warning(f"Skipping label copy for bottle {bottle_id}: {label_detail}")
-                else:
-                    label_dir = MEDIA_DIR / "bottles" / bottle_id
-                    label_dir.mkdir(parents=True, exist_ok=True)
-                    dest_label = label_dir / "label.jpg"
-                    logger.info(f"Copying label: {temp_label} -> {dest_label}")
-                    shutil.copy2(temp_label, dest_label)
-
-                    # Update label path in DB
-                    bottle_repo.update_label_path(int(bottle_id), f"bottles/{bottle_id}/label.jpg")
-            else:
-                logger.warning(f"Temp label not found: {temp_label}")
-                if temp_upload_dir.exists():
-                    dir_contents = list(temp_upload_dir.iterdir())
-                else:
-                    dir_contents = "directory does not exist"
-                logger.warning(f"  Upload dir contents: {dir_contents}")
+            copy_temp_label(request.upload_id, bottle_id, bottle_repo, request.temp_label_index)
 
         logger.info(f"Bottle saved successfully: id={bottle_id}")
 

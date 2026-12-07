@@ -1,14 +1,17 @@
 """Event management endpoints for multi-user tasting events."""
 
 import json
+import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from loguru import logger
+from pydantic import ValidationError
 
+from ...core.models import BottleMetadata
 from ...db.repositories import get_bottle_repo, get_event_repo
 from ...db.repositories.bottle_repo import SQLiteBottleRepository
 from ...db.repositories.event_repo import SQLiteEventRepository
@@ -18,6 +21,7 @@ from ..cookies import is_secure_request
 from ..schemas.events import (
     AddEventBottleRequest,
     AddEventCocktailRequest,
+    AddTempBottleRequest,
     CocktailRating,
     CreateCocktailEventRequest,
     CreateEventRequest,
@@ -30,7 +34,10 @@ from ..schemas.events import (
     JoinEventRequest,
     SubmitCocktailRatingRequest,
 )
+from ..services.duplicate_service import build_duplicate_matches
 from ..templating import make_templates
+from .bottles.extraction import extraction_stream
+from .bottles.save import MEDIA_DIR, clean_bottle_data, copy_temp_label
 
 router = APIRouter()
 
@@ -98,7 +105,7 @@ async def create_event(
     """Create a new tasting event."""
     try:
         # Validate blind numbers if blind mode
-        if request_data.is_blind:
+        if request_data.is_blind and request_data.bottle_ids:
             if not request_data.blind_numbers:
                 raise HTTPException(
                     status_code=400,
@@ -352,15 +359,30 @@ async def close_event(
 async def delete_event(
     event_id: str,
     repo: SQLiteEventRepository = Depends(get_event_repo),
+    bottle_repo: SQLiteBottleRepository = Depends(get_bottle_repo),
 ):
-    """Delete an event."""
+    """Delete an event, and the temp bottles it owns (with everyone's scores
+    for them). Kept (promoted) bottles are collection bottles and stay."""
     try:
+        temp_ids = bottle_repo.temp_bottle_ids(event_id)
         deleted = repo.delete(event_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Event not found")
 
-        logger.info(f"Deleted event: {event_id}")
-        return {"status": "deleted", "event_id": event_id}
+        removed = 0
+        for bottle_id in temp_ids:
+            # Another event may also use this temp bottle: hand it over rather
+            # than delete that event's scores along with this one.
+            others = repo.events_using_bottle(bottle_id)
+            if others:
+                bottle_repo.reassign_temp(bottle_id, others[0])
+                continue
+            bottle_repo.delete(bottle_id)  # cascades its tastings (FKs are ON)
+            shutil.rmtree(MEDIA_DIR / "bottles" / str(bottle_id), ignore_errors=True)
+            removed += 1
+
+        logger.info(f"Deleted event: {event_id} ({removed} temp bottle(s) removed)")
+        return {"status": "deleted", "event_id": event_id, "temp_bottles_deleted": removed}
 
     except HTTPException:
         raise
@@ -372,6 +394,74 @@ async def delete_event(
 # ============================================================================
 # API ROUTES - EVENT BOTTLES
 # ============================================================================
+
+def _open_bottle_event(repo: SQLiteEventRepository, event_id: str) -> dict:
+    """The event, if it's a bottle event that still takes bottles; else HTTP error."""
+    event = repo.get_by_id(event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    if event.get("event_type") != EventType.BOTTLE:
+        raise HTTPException(status_code=400, detail="Not a bottle event")
+    if event["status"] == EventStatus.CLOSED:
+        raise HTTPException(status_code=400, detail="Event is closed")
+    return event
+
+
+def _add_to_event(
+    event: dict,
+    bottle_id: str,
+    bottle: BottleMetadata,
+    repo: SQLiteEventRepository,
+    blind_number: int | None = None,
+    temporary: bool = False,
+) -> dict:
+    """Add a bottle to an event. Shared by the collection add and the snap add,
+    so both get the 409 for repeats, blind numbering and blind-safe replies."""
+    event_id = event["event_id"]
+    if any(b["bottle_id"] == bottle_id for b in event["bottles"]):
+        raise HTTPException(status_code=409, detail="Bottle is already in this event")
+
+    number = None
+    if event["is_blind"]:
+        used_numbers = {b["blind_number"] for b in event["bottles"] if b["blind_number"]}
+        if blind_number is not None:
+            if blind_number in used_numbers:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Blind number {blind_number} is already taken"
+                )
+            number = blind_number
+        else:
+            number = max(used_numbers, default=0) + 1
+
+    bottle_name = bottle.display_name
+    event_bottle = EventBottle(
+        bottle_id=bottle_id,
+        bottle_name=bottle_name,
+        bottle_path=str(bottle_id),
+        blind_number=number,
+        temporary=temporary,
+    )
+
+    repo.add_bottle_to_event(event_id, event_bottle.model_dump(exclude={"temporary"}))
+    logger.info(
+        f"Added bottle '{bottle_name}' to event {event_id}"
+        f"{f' as blind #{number}' if number else ''}"
+    )
+
+    # Blind events: don't echo the bottle identity back in a payload the
+    # participant UI might surface — return the blind number only.
+    if event["is_blind"] and event["status"] == EventStatus.OPEN:
+        return {
+            "message": "Bottle added",
+            "bottle": {
+                "bottle_id": bottle_id,
+                "bottle_name": f"Bottle #{number}",
+                "blind_number": number,
+            },
+        }
+    return {"message": "Bottle added", "bottle": event_bottle.model_dump()}
+
 
 @router.post("/api/v1/events/{event_id}/bottles", dependencies=[Depends(require("events.participate"))])
 async def add_event_bottle(
@@ -387,15 +477,7 @@ async def add_event_bottle(
     who added them.
     """
     try:
-        event = repo.get_by_id(event_id)
-        if event is None:
-            raise HTTPException(status_code=404, detail="Event not found")
-
-        if event.get("event_type") != EventType.BOTTLE:
-            raise HTTPException(status_code=400, detail="Not a bottle event")
-
-        if event["status"] == EventStatus.CLOSED:
-            raise HTTPException(status_code=400, detail="Event is closed")
+        event = _open_bottle_event(repo, event_id)
 
         try:
             bottle = bottle_repo.get_by_id(int(request_data.bottle_id))
@@ -407,54 +489,129 @@ async def add_event_bottle(
                 detail=f"Bottle not found for ID: {request_data.bottle_id}"
             )
 
-        if any(b["bottle_id"] == request_data.bottle_id for b in event["bottles"]):
-            raise HTTPException(status_code=409, detail="Bottle is already in this event")
-
-        blind_number = None
-        if event["is_blind"]:
-            used_numbers = {b["blind_number"] for b in event["bottles"] if b["blind_number"]}
-            if request_data.blind_number is not None:
-                if request_data.blind_number in used_numbers:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Blind number {request_data.blind_number} is already taken"
-                    )
-                blind_number = request_data.blind_number
-            else:
-                blind_number = max(used_numbers, default=0) + 1
-
-        bottle_name = bottle.display_name
-        event_bottle = EventBottle(
-            bottle_id=request_data.bottle_id,
-            bottle_name=bottle_name,
-            bottle_path=str(request_data.bottle_id),
-            blind_number=blind_number,
-        )
-
-        repo.add_bottle_to_event(event_id, event_bottle.model_dump())
-        logger.info(
-            f"Added bottle '{bottle_name}' to event {event_id}"
-            f"{f' as blind #{blind_number}' if blind_number else ''}"
-        )
-
-        # Blind events: don't echo the bottle identity back in a payload the
-        # participant UI might surface — return the blind number only.
-        if event["is_blind"] and event["status"] == EventStatus.OPEN:
-            return {
-                "message": "Bottle added",
-                "bottle": {
-                    "bottle_id": request_data.bottle_id,
-                    "bottle_name": f"Bottle #{blind_number}",
-                    "blind_number": blind_number,
-                },
-            }
-        return {"message": "Bottle added", "bottle": event_bottle}
+        return _add_to_event(event, request_data.bottle_id, bottle, repo, request_data.blind_number)
 
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Failed to add bottle to event: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============================================================================
+# API ROUTES - SNAPPED (TEMP) BOTTLES
+# ============================================================================
+# A bottle someone brought that isn't in the collection: photograph it, the
+# label model extracts the fields, a participant checks them, and it joins the
+# event as a temp bottle (bottles.temp_event_id). Temp bottles stay out of the
+# collection, keep their scores, and are deleted with the event unless kept.
+
+@router.post("/api/v1/events/{event_id}/bottles/snap", dependencies=[Depends(require("events.participate"))])
+async def snap_event_bottle(
+    event_id: str,
+    file: UploadFile = File(...),
+    repo: SQLiteEventRepository = Depends(get_event_repo),
+):
+    """Extract a bottle's fields from a label photo, streamed as SSE.
+
+    Same pipeline and event format as /api/v1/bottles/upload/stream (which is
+    admin-only); this one is open to anyone in the event. Nothing is saved:
+    the "complete" event's bottle goes to POST .../bottles/temp after review.
+    """
+    event = _open_bottle_event(repo, event_id)
+    file_content = await file.read()
+    return extraction_stream(
+        file_content,
+        file.filename or "snap.jpg",
+        upload_type="bottle_image",
+        beverage_type=event["beverage_type"],
+    )
+
+
+@router.post("/api/v1/events/{event_id}/bottles/temp", dependencies=[Depends(require("events.participate"))])
+async def add_temp_bottle(
+    event_id: str,
+    request_data: AddTempBottleRequest,
+    repo: SQLiteEventRepository = Depends(get_event_repo),
+    bottle_repo: SQLiteBottleRepository = Depends(get_bottle_repo),
+):
+    """Add a snapped bottle to the event.
+
+    Returns {"status": "duplicate_found", "duplicates": [...]} when it looks
+    like a collection bottle (the UI offers "use that one"; resend with
+    add_as_new to override). Otherwise {"status": "added", "temporary": bool,
+    "message", "bottle"} - temporary is False when an identical bottle already
+    existed and was reused.
+    """
+    try:
+        event = _open_bottle_event(repo, event_id)
+
+        data = clean_bottle_data(request_data.bottle)
+        for key in ("id", "label_image_url", "vault_path", "inventory", "buy",
+                    "purchase_source", "purchase_link", "order_ref", "order_date"):
+            data.pop(key, None)
+        data["type"] = event["beverage_type"]
+        data.setdefault("source", "image")
+        try:
+            bottle = BottleMetadata(**data)
+        except ValidationError as e:
+            fields = ", ".join(str(err["loc"][0]) for err in e.errors() if err.get("loc"))
+            raise HTTPException(status_code=400, detail=f"Check these fields: {fields}")
+
+        # The same bottle already stored (collection or another tasting's temp):
+        # reuse it. The unique constraint wouldn't allow a second row anyway.
+        exact = bottle_repo.find_exact(bottle.producer, bottle.name, bottle.year, bottle.type)
+        if exact:
+            temporary = bottle_repo.temp_event_of(int(exact.id)) is not None
+            result = _add_to_event(event, str(exact.id), exact, repo, temporary=temporary)
+            return {"status": "added", "temporary": temporary, "reused": True, **result}
+
+        if not request_data.add_as_new:
+            duplicates = build_duplicate_matches(bottle, bottle_repo.get_all(bottle.type))
+            if duplicates:
+                return {"status": "duplicate_found", "duplicates": duplicates}
+
+        created = bottle_repo.create_temp(bottle, event_id)
+        if request_data.upload_id:
+            try:
+                uuid.UUID(request_data.upload_id)  # it becomes a path; no traversal
+            except ValueError:
+                logger.warning(f"Ignoring malformed upload_id {request_data.upload_id!r}")
+            else:
+                copy_temp_label(request_data.upload_id, str(created.id), bottle_repo)
+
+        result = _add_to_event(event, str(created.id), created, repo, temporary=True)
+        logger.info(f"Temp bottle {created.id} created for event {event_id}")
+        return {"status": "added", "temporary": True, "reused": False, **result}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to add snapped bottle: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/api/v1/events/{event_id}/bottles/{bottle_id}/keep", dependencies=[Depends(require("events.manage"))])
+async def keep_temp_bottle(
+    event_id: str,
+    bottle_id: str,
+    bottle_repo: SQLiteBottleRepository = Depends(get_bottle_repo),
+):
+    """Move a temp bottle into the collection; it then survives the event."""
+    try:
+        bid = int(bottle_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Bottle not found")
+    owner = bottle_repo.temp_event_of(bid)
+    if owner is None:
+        if bottle_repo.get_by_id(bid) is None:
+            raise HTTPException(status_code=404, detail="Bottle not found")
+        return {"status": "kept", "bottle_id": bottle_id, "message": "Already in the collection"}
+    if owner != event_id:
+        raise HTTPException(status_code=400, detail="Bottle belongs to a different event")
+    bottle_repo.promote(bid)
+    logger.info(f"Temp bottle {bid} from event {event_id} added to the collection")
+    return {"status": "kept", "bottle_id": bottle_id, "message": "Added to the collection"}
 
 
 # ============================================================================

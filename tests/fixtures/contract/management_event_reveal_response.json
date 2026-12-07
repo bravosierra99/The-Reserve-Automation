@@ -15,13 +15,15 @@
         "bottle_id": "1",
         "bottle_name": "Buffalo Trace - Weller 12 Year",
         "bottle_path": "1",
-        "blind_number": 1
+        "blind_number": 1,
+        "temporary": false
       },
       {
         "bottle_id": "2",
         "bottle_name": "Buffalo Trace - Weller Special Reserve",
         "bottle_path": "2",
-        "blind_number": 2
+        "blind_number": 2,
+        "temporary": false
       }
     ],
     "cocktails": [],

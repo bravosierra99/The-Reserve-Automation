@@ -757,4 +757,56 @@ describe('manage events', () => {
         expect(app.loadManagedEvents).toHaveBeenCalled();
         expect(app.toasts).toHaveLength(1);
     });
+
+    // Temp (snapped) bottles: event_detail_with_temp is a real GET of an open,
+    // non-blind event holding one snapped bottle (bottles[].temporary).
+    it('lists snapped bottles, but not a blind tasting\'s before the reveal', () => {
+        const app = freshApp();
+        const event = loadContract('event_detail_with_temp');
+        expect(app.tempBottles(event).map(b => b.bottle_name)).toEqual(['Wild Turkey - Rare Breed']);
+        expect(app.showTempBottles(event)).toBe(true);
+        expect(app.showTempBottles({ ...event, is_blind: true })).toBe(false);
+        expect(app.showTempBottles({ ...event, is_blind: true, status: 'revealed' })).toBe(true);
+        expect(app.tempBottles(loadContract('event_detail'))).toEqual([]);
+        expect(app.tempBottles(undefined)).toEqual([]);
+    });
+
+    it('keepTempBottle adds the bottle to the collection and refreshes', async () => {
+        const app = freshApp();
+        app.loadManagedEvents = vi.fn();
+        const event = loadContract('event_detail_with_temp');
+        const [temp] = app.tempBottles(event);
+        global.fetch = routeFetch([
+            ['/keep', jsonResponse(loadContract('event_keep_temp_bottle_response'))],
+        ]);
+        await app.keepTempBottle(event.event_id, temp);
+        expect(global.fetch).toHaveBeenCalledWith(
+            `/api/v1/events/${event.event_id}/bottles/${temp.bottle_id}/keep`, { method: 'POST' }
+        );
+        expect(app.loadManagedEvents).toHaveBeenCalled();
+        expect(app.toasts[0].message).toContain('Wild Turkey - Rare Breed');
+    });
+
+    it('keepTempBottle alerts the server reason on failure', async () => {
+        const app = freshApp();
+        app.loadManagedEvents = vi.fn();
+        global.fetch = routeFetch([
+            ['/keep', jsonResponse({ detail: 'Bottle belongs to a different event' }, { ok: false, status: 400 })],
+        ]);
+        await app.keepTempBottle('e1', { bottle_id: '6', bottle_name: 'X' });
+        expect(alert).toHaveBeenCalledWith('Bottle belongs to a different event');
+        expect(app.loadManagedEvents).not.toHaveBeenCalled();
+    });
+
+    it('deleteEventFromManagement warns that snapped bottles and their scores go too', async () => {
+        const app = freshApp();
+        app.loadManagedEvents = vi.fn();
+        const event = loadContract('event_detail_with_temp');
+        app.managedEvents = [event];
+        global.fetch = routeFetch([[`/api/v1/events/${event.event_id}`, jsonResponse({})]]);
+        confirm.mockReturnValueOnce(false);
+        await app.deleteEventFromManagement(event.event_id);
+        expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining('1 snapped bottle not in the collection'));
+        expect(global.fetch).not.toHaveBeenCalled();
+    });
 });

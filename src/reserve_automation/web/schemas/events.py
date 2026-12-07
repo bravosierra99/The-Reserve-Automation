@@ -33,6 +33,10 @@ class EventBottle(BaseModel):
     bottle_name: str = Field(..., description="Full bottle name")
     bottle_path: str = Field(..., description="Vault path for bottle image retrieval")
     blind_number: Optional[int] = Field(None, description="Bottle number for blind tastings")
+    temporary: bool = Field(
+        False,
+        description="Snapped at this tasting; not in the collection, deleted with the event unless kept",
+    )
 
 
 class EventCocktail(BaseModel):
@@ -90,7 +94,8 @@ class CreateEventRequest(BaseModel):
     beverage_type: str = Field(..., description="wine or whiskey")
     is_blind: bool = Field(default=False, description="Enable blind tasting mode")
     host_name: str = Field(..., min_length=1, description="Host name")
-    bottle_ids: list[str] = Field(..., min_length=1, description="List of opaque bottle IDs")
+    # May be empty: a tasting can start bare and get bottles added or snapped during it.
+    bottle_ids: list[str] = Field(default_factory=list, description="List of opaque bottle IDs")
     blind_numbers: Optional[list[int]] = Field(None, description="Bottle numbers (required if is_blind)")
 
 
@@ -111,6 +116,16 @@ class AddEventBottleRequest(BaseModel):
     blind_number: Optional[int] = Field(
         None,
         description="Blind number for blind events; defaults to the next unused number"
+    )
+
+
+class AddTempBottleRequest(BaseModel):
+    """Request to add a snapped bottle (not in the collection) to a bottle event."""
+    bottle: dict = Field(..., description="Bottle fields from the snap extraction, as edited")
+    upload_id: Optional[str] = Field(None, description="Snap upload id, for its label image")
+    add_as_new: bool = Field(
+        False,
+        description="Skip the collection look-alike check (the user said it's a different bottle)",
     )
 
 

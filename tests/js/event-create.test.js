@@ -95,12 +95,12 @@ describe('addBottleToEvent / removeBottleFromEvent', () => {
 });
 
 describe('canCreateEvent', () => {
-    it('requires name, host, and at least one bottle', () => {
+    it('requires a name and host; bottles can come later (added or snapped mid-tasting)', () => {
         expect(component.canCreateEvent()).toBe(false);
 
         component.eventName = 'Bourbon Night';
         component.eventHostName = 'Ben';
-        expect(component.canCreateEvent()).toBe(false); // no bottles yet
+        expect(component.canCreateEvent()).toBe(true); // no bottles yet is fine
 
         component.addBottleToEvent(WELLER12);
         expect(component.canCreateEvent()).toBe(true);

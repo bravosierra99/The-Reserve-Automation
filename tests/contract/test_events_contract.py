@@ -32,8 +32,17 @@ frontend consumes:
                                  EventBottle echo (bottle_path present,
                                  blind_number null)
 
-The add-bottle events are created AFTER the events_list capture so every
-pre-existing fixture above stays byte-identical.
+    event_snap_complete          final SSE event of POST .../bottles/snap
+                                 (event-detail.js startSnap; label model faked)
+    event_temp_bottle_added      POST .../bottles/temp, added as a temp bottle
+    event_temp_bottle_duplicates POST .../bottles/temp that looks like a
+                                 collection bottle (duplicate_found)
+    event_detail_with_temp       GET /api/v1/events/{id} holding a temp bottle
+                                 (bottles[].temporary; management-app.js)
+    event_keep_temp_bottle_response  POST .../bottles/{id}/keep
+
+The add-bottle and snap events are created AFTER the events_list capture so
+every pre-existing fixture above stays byte-identical.
 
 Score design (whiskey /10 = nose/3 + palate/3 + finish/3 + overall/1), chosen
 so rankings are unambiguous and JS tests can assert them:
@@ -312,6 +321,83 @@ def event_flow(contract_client, contract_db):
     assert add_open.status_code == 200, add_open.text
     captured["event_add_bottle_response_open"] = add_open.json()
 
+    # --- Snap a bottle that isn't in the collection (event-detail.js startSnap
+    # + addSnappedBottle, management-app.js keepTempBottle). Appended last, like
+    # the add-bottle flow, so earlier fixtures stay byte-identical. Only the
+    # label model is faked; the SSE framing and bottle JSON are the real code's.
+    import json as _json
+    from io import BytesIO
+    from unittest.mock import AsyncMock, patch
+
+    from PIL import Image
+
+    from reserve_automation.web.routes.bottles import extraction as ext
+    from reserve_automation.web.services.extraction_service import ExtractionService
+
+    class _FakeLabelModel(ExtractionService):
+        def __init__(self, *a, **k):
+            pass
+
+        async def extract_bottle_from_image(self, image_path, beverage_type):
+            return BottleMetadata(
+                producer="Wild Turkey", name="Rare Breed", type="whiskey",
+                proof=116.8, source="image:original.jpg", confidence=0.9,
+            ), {}
+
+    snap_event = contract_client.post("/api/v1/events", json={
+        "name": "Contract Snap Night",
+        "beverage_type": "whiskey",
+        "is_blind": False,
+        "host_name": "Ben",
+        "bottle_ids": [str(bottles[0].id)],
+    })
+    assert snap_event.status_code == 200, snap_event.text
+    snap_event_id = snap_event.json()["event_id"]
+
+    photo = BytesIO()
+    Image.new("RGB", (60, 120), color="brown").save(photo, format="JPEG")
+    with patch.object(ext, "ExtractionService", _FakeLabelModel), \
+         patch.object(ext, "_poll_for_model", AsyncMock(return_value=(True, ""))):
+        snap = contract_client.post(
+            f"/api/v1/events/{snap_event_id}/bottles/snap",
+            files={"file": ("snap.jpg", photo.getvalue(), "image/jpeg")},
+            cookies=GUEST,
+        )
+    assert snap.status_code == 200, snap.text
+    sse = [_json.loads(line[6:]) for line in snap.text.splitlines() if line.startswith("data: ")]
+    assert sse[-1]["status"] == "complete", sse
+    captured["event_snap_complete"] = sse[-1]
+
+    # The page posts the extracted bottle back, as checked. (No upload_id here:
+    # the label copy would write into the dev media dir; it isn't in the reply.)
+    added = contract_client.post(
+        f"/api/v1/events/{snap_event_id}/bottles/temp",
+        json={"bottle": sse[-1]["bottles"][0], "upload_id": None, "add_as_new": False},
+        cookies=GUEST,
+    )
+    assert added.status_code == 200, added.text
+    assert added.json()["status"] == "added", added.text
+    captured["event_temp_bottle_added"] = added.json()
+
+    lookalike = contract_client.post(
+        f"/api/v1/events/{snap_event_id}/bottles/temp",
+        json={"bottle": {**sse[-1]["bottles"][0], "producer": "Buffalo Trace",
+                         "name": "Weller Special Reserve Bourbon"}},
+        cookies=GUEST,
+    )
+    assert lookalike.json()["status"] == "duplicate_found", lookalike.text
+    captured["event_temp_bottle_duplicates"] = lookalike.json()
+
+    with_temp = contract_client.get(f"/api/v1/events/{snap_event_id}")
+    assert with_temp.status_code == 200, with_temp.text
+    captured["event_detail_with_temp"] = with_temp.json()
+
+    keep = contract_client.post(
+        f"/api/v1/events/{snap_event_id}/bottles/{added.json()['bottle']['bottle_id']}/keep"
+    )
+    assert keep.status_code == 200, keep.text
+    captured["event_keep_temp_bottle_response"] = keep.json()
+
     return captured
 
 
@@ -360,3 +446,14 @@ def test_event_add_bottle_response_open_contract(event_flow):
         "event_add_bottle_response_open",
         event_flow["event_add_bottle_response_open"],
     )
+
+
+@pytest.mark.parametrize("name", [
+    "event_snap_complete",
+    "event_temp_bottle_added",
+    "event_temp_bottle_duplicates",
+    "event_detail_with_temp",
+    "event_keep_temp_bottle_response",
+])
+def test_snapped_bottle_contracts(event_flow, name):
+    assert_contract(name, event_flow[name])

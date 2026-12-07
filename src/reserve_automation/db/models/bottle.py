@@ -88,6 +88,15 @@ class BottleModel(Base):
     # Image storage (relative path in media/)
     label_image_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
+    # Temp bottle: snapped at a tasting event and not part of the collection.
+    # Set = the event that owns it. Temp bottles are hidden from get_all()/search()
+    # and are deleted with their event unless promoted (cleared to NULL).
+    # #CLAUDE_REQ: Deliberately NOT a BottleMetadata field. Bottle saves are full
+    #              overwrites via converters.pydantic_to_bottle, so a field there
+    #              would be wiped by any editor save that didn't echo it back.
+    #              Only SQLiteBottleRepository's temp methods may write it.
+    temp_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
     updated_at: Mapped[datetime] = mapped_column(

@@ -9,6 +9,7 @@ import uuid
 
 from sqlalchemy.orm import Session, joinedload
 
+from ..models.bottle import BottleModel
 from ..models.event import (
     EventBottleModel,
     EventCocktailModel,
@@ -27,6 +28,15 @@ class SQLiteEventRepository:
 
     def _event_to_dict(self, event: EventModel) -> dict:
         """Convert an EventModel with relationships to the dict format used by routes."""
+        # Temp (event-only) bottles: snapped at a tasting, not in the collection.
+        bottle_ids = [eb.bottle_id for eb in event.bottles]
+        temp_ids = {
+            row[0]
+            for row in self.db.query(BottleModel.id)
+            .filter(BottleModel.id.in_(bottle_ids), BottleModel.temp_event_id.isnot(None))
+            .all()
+        } if bottle_ids else set()
+
         bottles = []
         for eb in event.bottles:
             bottles.append({
@@ -34,6 +44,7 @@ class SQLiteEventRepository:
                 "bottle_name": eb.bottle_name,
                 "bottle_path": str(eb.bottle_id),
                 "blind_number": eb.blind_number,
+                "temporary": eb.bottle_id in temp_ids,
             })
 
         cocktails = []
@@ -168,6 +179,15 @@ class SQLiteEventRepository:
         self.db.delete(event)
         self.db.commit()
         return True
+
+    def events_using_bottle(self, bottle_id: int) -> list[str]:
+        """Ids of the events a bottle is in."""
+        rows = (
+            self.db.query(EventBottleModel.event_id)
+            .filter(EventBottleModel.bottle_id == bottle_id)
+            .all()
+        )
+        return [r[0] for r in rows]
 
     def update_status(self, event_id: str, status: str) -> dict:
         event = self.db.get(EventModel, event_id)

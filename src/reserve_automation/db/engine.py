@@ -87,6 +87,7 @@ def _run_migrations(engine: Engine) -> None:
         ("cocktail_tastings", "hidden BOOLEAN NOT NULL DEFAULT 0"),
         ("bottles",           "order_ref VARCHAR(100)"),
         ("bottles",           "order_date VARCHAR(20)"),
+        ("bottles",           "temp_event_id VARCHAR(36)"),
     ]
     with engine.connect() as conn:
         for table, col_def in migrations:

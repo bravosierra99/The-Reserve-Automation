@@ -1,0 +1,14 @@
+{
+  "status": "duplicate_found",
+  "duplicates": [
+    {
+      "id": "2",
+      "producer": "Buffalo Trace",
+      "name": "Weller Special Reserve",
+      "year": null,
+      "type": "whiskey",
+      "confidence": 0.83,
+      "reason": "Same producer: Buffalo Trace; Similar name: Weller Special Reserve"
+    }
+  ]
+}
